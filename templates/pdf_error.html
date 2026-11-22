@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}[MoneyWise] | PDF statement unavailable{% endblock %}
+
+{% block content %}
+<div class="card">
+    <div class="empty error-state">
+        <span class="empty-icon"><i data-lucide="file-x-2"></i></span>
+        <p class="empty-title">We couldn't create your PDF statement</p>
+        <p class="empty-sub">{{ message }}</p>
+        <p class="hint">Nothing was changed in your piggy bank. You can go back and try again.</p>
+        <a class="btn" href="{{ url_for('piggy', month=month) }}">
+            <i data-lucide="piggy-bank"></i> Back to Piggy Bank
+        </a>
+    </div>
+</div>
+{% endblock %}

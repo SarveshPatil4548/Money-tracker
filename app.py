@@ -1,11 +1,13 @@
 import csv
 import hashlib
 import hmac
+import importlib
 import io
 import json
 import os
 import secrets
 import sys
+import traceback
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -111,6 +113,101 @@ def _csrf_error(message="Your session expired. Refresh the page and try again.")
     return jsonify(ok=False, code="csrf_expired", error=message), 403
 
 
+#: Every library needed to build or validate a piggy-bank PDF statement.
+#: Each entry is (import candidates, pip package name, exact pinned install).
+PDF_DEPENDENCIES = (
+    (("reportlab",), "reportlab", "reportlab==4.2.5"),
+    (("qrcode",), "qrcode", "qrcode==8.2"),
+    (("PIL",), "Pillow", "Pillow==13.0.0"),
+    (("pymupdf", "fitz"), "PyMuPDF", "PyMuPDF==2.1"),
+)
+PDF_MISSING = []
+PDF_DEPENDENCIES_OK = True
+
+PDF_ERROR_MESSAGE = "We couldn't create the PDF statement. Please try again shortly."
+PDF_DATA_ERROR_MESSAGE = "We couldn't prepare the statement data. Please try again shortly."
+PDF_UNAVAILABLE_MESSAGE = (
+    "PDF statements are unavailable because a required library is missing. "
+    "Check the server terminal for the install command."
+)
+
+
+def _check_pdf_dependencies():
+    """Return details for every PDF library that cannot be imported."""
+    missing = []
+    for modules, package, install in PDF_DEPENDENCIES:
+        for module in modules:
+            try:
+                importlib.import_module(module)
+                break
+            except Exception:  # noqa: BLE001 - any import failure disables PDFs
+                continue
+        else:
+            missing.append(
+                {
+                    "module": modules[0],
+                    "package": package,
+                    "install": install,
+                }
+            )
+    return missing
+
+
+def check_pdf_dependencies():
+    """Warn in the terminal and remember which PDF libraries are missing."""
+    global PDF_MISSING, PDF_DEPENDENCIES_OK
+
+    PDF_MISSING = _check_pdf_dependencies()
+    PDF_DEPENDENCIES_OK = not PDF_MISSING
+    if PDF_DEPENDENCIES_OK:
+        print("PDF statement dependencies: OK", flush=True)
+        return True
+
+    for item in PDF_MISSING:
+        print(
+            "WARNING: PDF statements are disabled - required library "
+            f"'{item['package']}' (import '{item['module']}') is missing.",
+            flush=True,
+        )
+        print(f"  Install it with: python -m pip install {item['install']}", flush=True)
+    print(
+        "  Or install every dependency with: python -m pip install -r requirements.txt",
+        flush=True,
+    )
+    return False
+
+
+def check_pdf_assets():
+    """Warn about missing local fonts/logo files; PDF generation has fallbacks."""
+    from piggy_statement_pdf import missing_pdf_assets
+
+    missing = missing_pdf_assets()
+    if missing:
+        print(
+            "WARNING: some PDF statement assets are missing; built-in fallbacks will be used:",
+            flush=True,
+        )
+        for path in missing:
+            print(f"  {path}", flush=True)
+    return missing
+
+
+def _redact_secrets(text):
+    """Remove known secret values before an exception is written to the terminal."""
+    result = str(text)
+    for key in ("DB_PASSWORD", "FLASK_SECRET_KEY"):
+        value = os.getenv(key) or ""
+        if len(value) >= 3:
+            result = result.replace(value, "***REDACTED***")
+    return result
+
+
+def _log_pdf_exception(context):
+    """Print the full traceback to the server terminal, with secrets masked."""
+    detail = _redact_secrets(traceback.format_exc())
+    print(f"[PDF ERROR] {context}\n{detail}", file=sys.stderr, flush=True)
+
+
 @app.before_request
 def _session_and_host_guard():
     """Keep the session cookie alive and on one host.
@@ -189,6 +286,8 @@ def inject_globals():
         "today": date.today().isoformat(),
         "budget_alerts": alerts,
         "budget_alert_count": len(alerts),
+        "pdf_ready": PDF_DEPENDENCIES_OK,
+        "pdf_missing": [item["package"] for item in PDF_MISSING],
     }
 
 
@@ -1401,39 +1500,44 @@ def _statement_path(file_path):
     return target
 
 
+def _pdf_failure_response(opts, message):
+    """Preview gets a styled HTML page; downloads get a toast on the piggy page."""
+    month = opts.get("month") or _budget_month(request.args.get("month"))
+    if opts.get("preview"):
+        return render_template("pdf_error.html", message=message, month=month), 500
+    flash(message, "error")
+    return redirect(url_for("piggy", month=month))
+
+
 @app.route("/piggy/statement.pdf")
 def export_piggy_pdf():
     """Generate (or preview) a piggy-bank PDF statement with filters/options."""
     opts = _piggy_statement_options(request.args)
+
+    if not PDF_DEPENDENCIES_OK:
+        return _pdf_failure_response(opts, PDF_UNAVAILABLE_MESSAGE)
+
     try:
         data = _collect_statement_data(opts)
     except Exception:  # noqa: BLE001
-        app.logger.exception("could not collect piggy statement data")
-        if opts["preview"] or _is_json_request():
-            return jsonify(ok=False, error="Could not prepare statement data."), 500
-        flash("Could not prepare the statement data.", "error")
-        return redirect(url_for("piggy", month=_budget_month(request.args.get("month"))))
+        _log_pdf_exception("collect piggy statement data")
+        return _pdf_failure_response(opts, PDF_DATA_ERROR_MESSAGE)
 
     try:
         pdf_bytes = _build_piggy_statement_pdf_new(data, opts, statement_file_hash="")
-    except Exception:  # noqa: BLE001 - never a bare 500
-        app.logger.exception("could not build the piggy bank PDF statement")
-        if opts["preview"] or _is_json_request():
-            return jsonify(ok=False, error="Could not create the PDF statement."), 500
-        flash(
-            "Could not create the PDF statement. Make sure ReportLab is installed "
-            "(pip install -r requirements.txt).",
-            "error",
-        )
-        return redirect(url_for("piggy", month=_budget_month(request.args.get("month"))))
+    except Exception:  # noqa: BLE001 - never a bare 500 or raw JSON
+        _log_pdf_exception("build piggy bank PDF statement")
+        return _pdf_failure_response(opts, PDF_ERROR_MESSAGE)
 
     digest = hashlib.sha256(pdf_bytes).hexdigest()
-    # inject file hash into verification box by rebuilding once (hash of final bytes stored)
+    # Inject the file hash into the verification box by rebuilding once. If that
+    # rebuild fails, keep the first valid PDF and log the traceback; its stored
+    # hash still matches the bytes that are downloaded.
     try:
         pdf_bytes = _build_piggy_statement_pdf_new(data, opts, statement_file_hash=digest)
         digest = hashlib.sha256(pdf_bytes).hexdigest()
     except Exception:  # noqa: BLE001
-        pass
+        _log_pdf_exception("rebuild piggy bank PDF statement with file hash")
 
     stamp = data["period_end"].strftime("%Y%m%d")
     safe_no = data["statement_no"].replace("/", "-")
@@ -1471,15 +1575,12 @@ def export_piggy_pdf():
         )
         # store statement number hint by renaming? no, keep file_name; we derive number from year+id; better embed in filename prefix already done
     except Exception:  # noqa: BLE001
-        app.logger.exception("could not record the piggy bank PDF statement")
+        _log_pdf_exception("save piggy bank PDF statement record")
         try:
             target.unlink(missing_ok=True)
         except OSError:
             pass
-        if _is_json_request():
-            return jsonify(ok=False, error="Could not save the PDF statement record."), 500
-        flash("Could not save the PDF statement record - the file was discarded.", "error")
-        return redirect(url_for("piggy", month=_budget_month(request.args.get("month"))))
+        return _pdf_failure_response(opts, PDF_ERROR_MESSAGE)
 
     return Response(
         pdf_bytes,
@@ -1663,6 +1764,10 @@ def run_startup_backup():
         print(f"WARNING: startup backup FAILED: {exc}", flush=True)
         return None
 
+
+check_pdf_dependencies()
+if PDF_DEPENDENCIES_OK:
+    check_pdf_assets()
 
 with app.app_context():
     name, counts, report = db.startup_report()

@@ -217,6 +217,14 @@ h1, h2, h3, h4 { line-height: 1.25; font-weight: var(--weight-semibold); letter-
 .btn:hover { background: var(--accent-hover); text-decoration: none; }
 .btn:active { background: var(--accent-active); transform: translateY(1px); }
 .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+.btn:disabled:hover { background: var(--accent); }
+.btn-secondary:disabled:hover { background: var(--surface); }
 
 .btn-secondary {
   background: var(--surface);
@@ -234,6 +242,7 @@ h1, h2, h3, h4 { line-height: 1.25; font-weight: var(--weight-semibold); letter-
 .btn-danger:hover { background: color-mix(in srgb, var(--expense) 88%, black); }
 
 .btn-sm { padding: var(--space-2) var(--space-3); font-size: var(--text-sm); border-radius: var(--radius-sm); }
+
 .btn-sm svg { width: 15px; height: 15px; }
 .btn-block { width: 100%; }
 

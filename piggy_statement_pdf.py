@@ -26,6 +26,37 @@ from xml.sax.saxutils import escape
 
 BASE_DIR = Path(__file__).resolve().parent
 
+# Absolute asset paths, resolved from the project folder so the PDF can be
+# generated no matter which directory the app was started from.
+FONT_REGULAR_PATH = BASE_DIR / "static" / "fonts" / "NotoSans-Regular.ttf"
+FONT_BOLD_PATH = BASE_DIR / "static" / "fonts" / "NotoSans-Bold.ttf"
+INTER_REGULAR_PATH = BASE_DIR / "static" / "fonts" / "Inter-Regular.ttf"
+INTER_BOLD_PATH = BASE_DIR / "static" / "fonts" / "Inter-Bold.ttf"
+INTER_VARIABLE_PATH = BASE_DIR / "static" / "fonts" / "Inter-Variable.ttf"
+LOGO_PRIMARY_PATH = BASE_DIR / "static" / "img" / "apple-touch-icon.png"
+LOGO_FALLBACK_PATH = BASE_DIR / "static" / "img" / "favicon-32x32.png"
+
+REQUIRED_PDF_ASSETS = (
+    FONT_REGULAR_PATH,
+    FONT_BOLD_PATH,
+    LOGO_PRIMARY_PATH,
+    LOGO_FALLBACK_PATH,
+)
+
+
+def resolve_project_path(value) -> Path:
+    """Return an absolute path, treating relative values as project-relative."""
+    path = Path(str(value or ""))
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    return path.resolve()
+
+
+def missing_pdf_assets() -> list[str]:
+    """Return absolute paths of PDF assets that are not present on disk."""
+    return [str(path) for path in REQUIRED_PDF_ASSETS if not path.is_file()]
+
+
 # ----------------------------- design tokens ------------------------------ #
 
 SPACE = 8  # 8pt grid base (points)
@@ -244,8 +275,8 @@ def register_fonts():
 
     candidates = [
         (
-            BASE_DIR / "static" / "fonts" / "NotoSans-Regular.ttf",
-            BASE_DIR / "static" / "fonts" / "NotoSans-Bold.ttf",
+            FONT_REGULAR_PATH,
+            FONT_BOLD_PATH,
             "NotoSans",
             "NotoSans-Bold",
         ),
@@ -268,14 +299,14 @@ def register_fonts():
             "AppSans-Bold",
         ),
         (
-            BASE_DIR / "static" / "fonts" / "Inter-Variable.ttf",
-            BASE_DIR / "static" / "fonts" / "Inter-Variable.ttf",
+            INTER_VARIABLE_PATH,
+            INTER_VARIABLE_PATH,
             "InterVar",
             "InterVar",
         ),
         (
-            BASE_DIR / "static" / "fonts" / "Inter-Regular.ttf",
-            BASE_DIR / "static" / "fonts" / "Inter-Bold.ttf",
+            INTER_REGULAR_PATH,
+            INTER_BOLD_PATH,
             "Inter",
             "Inter-Bold",
         ),
@@ -955,9 +986,9 @@ def build_statement_pdf(
 
     def _logo_reader():
         candidates = [
-            logo_path,
-            BASE_DIR / "static" / "img" / "apple-touch-icon.png",
-            BASE_DIR / "static" / "img" / "favicon-32x32.png",
+            resolve_project_path(logo_path) if logo_path else None,
+            LOGO_PRIMARY_PATH,
+            LOGO_FALLBACK_PATH,
         ]
         for cand in candidates:
             if not cand:

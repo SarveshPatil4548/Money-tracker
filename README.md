@@ -24,10 +24,22 @@ string-built queries anywhere).
 
 - Python 3.13 (Windows, macOS or Linux)
 - MySQL 8.0 running locally (default port 3306)
+- PDF statements: `reportlab`, `qrcode`, `Pillow` and `PyMuPDF` are pinned in
+  `requirements.txt`; the app checks them at startup and disables the PDF button
+  with a tooltip if any are missing
 - An empty database, e.g. in MySQL Workbench:
   ```sql
   CREATE DATABASE IF NOT EXISTS money_tracker;
   ```
+
+## Quick start (Windows PowerShell)
+
+```powershell
+python -m pip install -r requirements.txt
+python app.py
+```
+
+Open **http://localhost:5000** once the server prints its startup report.
 
 ## Setup
 
@@ -37,7 +49,7 @@ string-built queries anywhere).
 cd C:\Users\HP\Downloads\money_tracker
 py -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
 ### 2. Configure the environment

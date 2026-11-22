@@ -27,6 +27,7 @@
         <a class="btn btn-secondary" href="{{ url_for('export_piggy_csv', month=month, contributor=contributor, type=entry_type) }}">
             <i data-lucide="file-spreadsheet"></i> CSV
         </a>
+        {% if pdf_ready %}
         <details class="piggy-statement-menu">
             <summary class="btn btn-secondary"><i data-lucide="file-text"></i> PDF statement</summary>
             <div class="piggy-statement-options card" data-statement-options>
@@ -85,6 +86,13 @@
                 </div>
             </div>
         </details>
+        {% else %}
+        <button type="button" class="btn btn-secondary" disabled
+                title="PDF statements are unavailable. Missing: {{ pdf_missing|join(', ') }}. See the server terminal for the install command."
+                aria-label="PDF statement unavailable">
+            <i data-lucide="file-x-2"></i> PDF statement
+        </button>
+        {% endif %}
         <button type="button" class="icon-btn" data-piggy-print
                 aria-label="Print this page" title="Print">
             <i data-lucide="printer"></i>
