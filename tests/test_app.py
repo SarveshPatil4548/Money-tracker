@@ -199,4 +199,16 @@ def test_backup_download(app, client):
 def test_health_endpoint(app, client):
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.get_json()["database"] == "money_tracker_test"
+    body = response.get_json()
+    assert body["status"] == "ok"
+    assert "database" not in body
+    assert "error" not in body
+
+
+def test_liveness_and_readiness_endpoints(app, client):
+    live = client.get("/healthz")
+    ready = client.get("/readyz")
+    assert live.status_code == 200
+    assert live.get_json() == {"status": "ok"}
+    assert ready.status_code == 200
+    assert ready.get_json() == {"status": "ok"}

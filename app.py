@@ -4,6 +4,7 @@ import hmac
 import importlib
 import io
 import json
+import logging
 import os
 import secrets
 import sys
@@ -14,12 +15,15 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, render_template, request, redirect, session, url_for, flash
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 # Load .env from next to this file, regardless of the working directory.
+# Existing environment variables always win (important for OCI/production).
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
-STATEMENTS_DIR = BASE_DIR / "statements"
-load_dotenv(ENV_FILE)
+# Keep generated files out of temp dirs; allow persistent mount/path in production.
+STATEMENTS_DIR = Path(os.getenv("STATEMENTS_DIR", str(BASE_DIR / "statements")))
+load_dotenv(ENV_FILE, override=False)
 
 import db
 
@@ -35,17 +39,28 @@ _SECRET_PLACEHOLDERS = {
 }
 
 
-def _load_or_create_secret_key():
-    """Return a stable strong key, writing one into .env on first run.
+def _is_production():
+    return (os.getenv("APP_ENV") or os.getenv("FLASK_ENV") or "").strip().lower() in {
+        "prod", "production"
+    }
 
-    A missing/placeholder key used to leave session cookies signed with a weak
-    or changing value, so the browser's cookie no longer matched the server
-    and every CSRF token looked expired. This writes the new key once and
-    never regenerates it afterwards.
+
+def _load_or_create_secret_key():
+    """Return a stable strong key.
+
+    Production: require FLASK_SECRET_KEY from the environment (never auto-write).
+    Development: keep the existing convenience behavior of generating and saving
+    a stable key to .env on first run.
     """
     key = (os.getenv("FLASK_SECRET_KEY") or "").strip()
     if key not in _SECRET_PLACEHOLDERS and len(key) >= 32:
         return key
+
+    if _is_production():
+        raise SystemExit(
+            "\n[FATAL] FLASK_SECRET_KEY is missing/weak. Set a strong random "
+            "FLASK_SECRET_KEY in the environment before starting production.\n"
+        )
 
     key = secrets.token_urlsafe(48)
     lines = []
@@ -82,7 +97,18 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(days=30),
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=_is_production(),
+    SESSION_REFRESH_EACH_REQUEST=True,
+    MAX_CONTENT_LENGTH=int(os.getenv("MAX_CONTENT_LENGTH", str(1024 * 1024))),
+    PREFERRED_URL_SCHEME="https" if _is_production() else "http",
+    TRAP_HTTP_EXCEPTIONS=False,
+    PROPAGATE_EXCEPTIONS=False,
 )
+
+# Behind Nginx/OCI load balancer, trust a single proxy hop for scheme/host.
+# This makes url_for(..., _external=True) and redirects use HTTPS in production.
+if _is_production():
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_port=1)
 
 
 def csrf_token():
@@ -212,19 +238,32 @@ def _log_pdf_exception(context):
 def _session_and_host_guard():
     """Keep the session cookie alive and on one host.
 
-    Use http://localhost:5000 as the canonical dev URL. Page requests that
-    arrive on 127.0.0.1 are redirected there so the cookie is not split
-    between two hostnames. JSON/fetch requests are left alone so an AJAX call
-    never turns into a cross-origin redirect.
+    Development convenience only: use http://localhost:5000 as the canonical
+    local URL. In production (behind Nginx/HTTPS) no host rewrite is performed.
+    JSON/fetch requests are left alone so an AJAX call never turns into a
+    cross-origin redirect.
     """
     session.permanent = True
     if request.method not in ("GET", "HEAD"):
         return None
     if "application/json" in (request.headers.get("Accept") or ""):
         return None
-    if request.host.startswith("127.0.0.1"):
+    if not _is_production() and request.host.startswith("127.0.0.1"):
         return redirect(request.url.replace("://127.0.0.1", "://localhost", 1), code=308)
     return None
+
+
+@app.after_request
+def _security_headers(response):
+    # Keep these conservative; app uses same-origin forms/fetch and local assets.
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    if _is_production():
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 
 @app.route("/csrf-token")
@@ -263,10 +302,10 @@ def format_inr(amount):
 app.jinja_env.filters["inr"] = format_inr
 
 # Connect to MySQL up front and fail loudly if it is unreachable. The app
-# never falls back to an in-memory or SQLite store - the settings come from
-# DB_* in .env (loaded from the file next to this one). Startup creates only
-# the tables that are missing and seeds default categories only when the
-# categories table is empty; it never deletes or resets data.
+# never falls back to an in-memory or SQLite store. Config comes from
+# DATABASE_URL or DB_* env vars (.env is loaded for local/dev convenience).
+# Startup creates only missing tables/columns/indexes and seeds default
+# categories only when the categories table is empty; it never deletes/reset data.
 try:
     db.init_db(app)
 except db.DatabaseUnavailable as exc:
@@ -441,11 +480,28 @@ def group_transactions(txns):
 
 @app.route("/health")
 def health():
-    """Liveness/readiness probe that confirms the MySQL connection."""
+    """Backward-compatible health endpoint (readiness-style)."""
     ok, detail = db.ping()
     if ok:
-        return jsonify({"status": "ok", "database": detail}), 200
-    return jsonify({"status": "error", "error": detail}), 503
+        return jsonify({"status": "ok"}), 200
+    app.logger.warning("health check failed: %s", detail)
+    return jsonify({"status": "error"}), 503
+
+
+@app.route("/healthz")
+def healthz():
+    """Liveness: process is up and can serve HTTP."""
+    return jsonify({"status": "ok"}), 200
+
+
+@app.route("/readyz")
+def readyz():
+    """Readiness: app can reach the database."""
+    ok, detail = db.ping()
+    if ok:
+        return jsonify({"status": "ok"}), 200
+    app.logger.warning("readiness check failed: %s", detail)
+    return jsonify({"status": "error"}), 503
 
 
 @app.route("/")
@@ -1748,9 +1804,12 @@ def server_error(_e):
 
 
 def run_startup_backup():
-    """Take a backup every time the app starts. Never crashes the app."""
+    """Take a backup on startup when enabled. Never crashes the app."""
     if db.testing_enabled():
         print("Startup backup skipped (TESTING is set).")
+        return None
+    if not _env_flag("RUN_STARTUP_BACKUP", default=not _is_production()):
+        print("Startup backup skipped (RUN_STARTUP_BACKUP is disabled).")
         return None
     try:
         import backup as backup_tool
@@ -1765,16 +1824,61 @@ def run_startup_backup():
         return None
 
 
-check_pdf_dependencies()
-if PDF_DEPENDENCIES_OK:
-    check_pdf_assets()
+def _env_flag(name, default=False):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
-with app.app_context():
-    name, counts, report = db.startup_report()
-    print("Startup database report:")
-    print(report, flush=True)
 
-run_startup_backup()
+def _configure_logging():
+    level = (os.getenv("LOG_LEVEL") or "INFO").upper()
+    logging.basicConfig(
+        level=getattr(logging, level, logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+
+def initialize_app(run_backup=None, init_db=True):
+    """Startup checks used by both local dev and production WSGI imports.
+
+    - Connects to DB / ensures schema (idempotent, no destructive resets).
+    - Checks PDF deps/assets.
+    - Prints a startup report.
+    - Optionally runs a startup backup (disabled by default in production).
+    """
+    _configure_logging()
+    if init_db:
+        db.init_db(app)
+
+    check_pdf_dependencies()
+    if PDF_DEPENDENCIES_OK:
+        check_pdf_assets()
+
+    with app.app_context():
+        name, counts, report = db.startup_report()
+        print("Startup database report:")
+        print(report, flush=True)
+
+    should_backup = _env_flag("RUN_STARTUP_BACKUP", default=not _is_production()) if run_backup is None else run_backup
+    if should_backup:
+        run_startup_backup()
+    else:
+        print("Startup backup skipped (disabled for this process).")
+    return app
+
+
+# Connect + initialize on import so python app.py, tests, and gunicorn wsgi:app all work.
+# DB connection is required; startup backup is opt-in via RUN_STARTUP_BACKUP.
+try:
+    initialize_app(run_backup=_env_flag("RUN_STARTUP_BACKUP", default=not _is_production()))
+except db.DatabaseUnavailable as exc:
+    raise SystemExit(f"\n[FATAL] {exc}\n")
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    debug = _env_flag("FLASK_DEBUG", default=False) and not _is_production()
+    app.run(
+        host=os.getenv("FLASK_HOST", "127.0.0.1"),
+        port=int(os.getenv("PORT", "5000")),
+        debug=debug,
+    )

@@ -1,0 +1,24 @@
+[Unit]
+Description=MoneyWise Flask app (Gunicorn)
+After=network.target
+
+[Service]
+Type=simple
+User=moneywise
+Group=www-data
+WorkingDirectory=/opt/moneywise/app
+EnvironmentFile=/etc/moneywise/moneywise.env
+ExecStart=/opt/moneywise/.venv/bin/gunicorn --config /opt/moneywise/app/deployment/oracle/gunicorn.conf.py wsgi:app
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=027
+
+# Basic hardening (safe defaults; adjust if needed)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

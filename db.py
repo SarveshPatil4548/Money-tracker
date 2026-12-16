@@ -6,7 +6,7 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 from dotenv import load_dotenv
 from flask_sqlalchemy import SQLAlchemy
@@ -14,11 +14,12 @@ from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, Ind
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
+# Load .env for local/dev convenience. Existing environment variables always win.
+load_dotenv(BASE_DIR / ".env", override=False)
 
 db = SQLAlchemy()
 
-CONNECT_TIMEOUT_SECONDS = 5
+CONNECT_TIMEOUT_SECONDS = int(os.getenv("DB_CONNECT_TIMEOUT", "5"))
 
 #: The database that holds real user data. Nothing may write to it while
 #: running under TESTING.
@@ -474,8 +475,43 @@ def testing_enabled():
 
 
 def _require_env():
-    """Return (config, error_message). error_message names the var and file."""
+    """Return (config, error_message). error_message names the var and file.
+
+    Supports either:
+      - DATABASE_URL (recommended for managed/production MySQL), or
+      - DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME (local/dev compatible).
+
+    Existing environment variables take precedence over .env.
+    """
     env_file = BASE_DIR / ".env"
+    database_url = (os.getenv("DATABASE_URL") or "").strip()
+    if database_url:
+        parsed = urlparse(database_url)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("mysql", "mysql+pymysql"):
+            return None, (
+                "DATABASE_URL must use the MySQL scheme "
+                "(mysql:// or mysql+pymysql://). PostgreSQL/SQLite are not supported."
+            )
+        name = (parsed.path or "").lstrip("/")
+        if not name:
+            return None, "DATABASE_URL must include a database name, e.g. /money_tracker"
+        config = {
+            "host": parsed.hostname or "localhost",
+            "port": int(parsed.port or 3306),
+            "user": parsed.username or "",
+            "password": parsed.password or "",
+            "name": name,
+            "ssl_ca": _env_truthy_or_value("DB_SSL_CA"),
+        }
+        missing = [k.upper() for k in ("host", "user") if not config.get(k)]
+        if missing:
+            return None, (
+                f"DATABASE_URL is missing required parts: {', '.join(missing)}. "
+                f"Copy .env.example to {env_file} and fill it in."
+            )
+        return config, None
+
     missing = []
     for var in ("DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD"):
         if os.getenv(var) is None:
@@ -494,7 +530,8 @@ def _require_env():
         vars_text = ", ".join(missing)
         return None, (
             f"Missing environment variable(s): {vars_text}. "
-            f"Copy .env.example to {env_file} and fill them in."
+            f"Set DATABASE_URL or the DB_* variables. "
+            f"Copy .env.example to {env_file} and fill it in."
         )
 
     config = {
@@ -503,8 +540,14 @@ def _require_env():
         "user": os.getenv("DB_USER"),
         "password": os.getenv("DB_PASSWORD") or "",
         "name": name,
+        "ssl_ca": _env_truthy_or_value("DB_SSL_CA"),
     }
     return config, None
+
+
+def _env_truthy_or_value(name):
+    value = (os.getenv(name) or "").strip()
+    return value or None
 
 
 def _guard_database(config):
@@ -529,7 +572,7 @@ def build_database_url(config):
     """Build a SQLAlchemy URL. The password never leaves this function in logs."""
     return (
         f"mysql+pymysql://{quote_plus(config['user'])}:{quote_plus(config['password'])}"
-        f"@{config['host']}:{config['port']}/{config['name']}"
+        f"@{config['host']}:{config['port']}/{config['name']}?charset=utf8mb4"
     )
 
 
@@ -942,13 +985,31 @@ def init_db(app):
     if guard_error:
         raise DatabaseUnavailable(guard_error)
 
+    connect_args = {"connect_timeout": CONNECT_TIMEOUT_SECONDS}
+    # Optional TLS CA certificate for managed MySQL (e.g. Oracle MySQL HeatWave).
+    ssl_ca = config.get("ssl_ca")
+    if ssl_ca:
+        connect_args["ssl"] = {"ca": ssl_ca}
+
     app.config["SQLALCHEMY_DATABASE_URI"] = build_database_url(config)
     app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
-        "connect_args": {"connect_timeout": CONNECT_TIMEOUT_SECONDS},
+        "connect_args": connect_args,
         "pool_pre_ping": True,
-        "pool_recycle": 3600,
+        "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "280")),
+        "pool_size": int(os.getenv("DB_POOL_SIZE", "5")),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "5")),
+        "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "30")),
     }
-    db.init_app(app)
+    # app.py initializes once at import; tests import the same app and may call
+    # init_db again in fixtures/helpers. Avoid double-registering the extension.
+    if "sqlalchemy" not in app.extensions:
+        db.init_app(app)
+    else:
+        with app.app_context():
+            try:
+                db.engine.dispose()
+            except Exception:
+                pass
 
     try:
         with app.app_context():

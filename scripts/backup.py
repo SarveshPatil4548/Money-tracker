@@ -21,10 +21,10 @@ sys.path.insert(0, str(BASE_DIR))
 
 from dotenv import load_dotenv  # noqa: E402
 
-load_dotenv(BASE_DIR / ".env")
+load_dotenv(BASE_DIR / ".env", override=False)
 
-DEFAULT_BACKUP_DIR = BASE_DIR / "backups"
-KEEP_LAST = 14
+DEFAULT_BACKUP_DIR = Path(os.getenv("BACKUP_DIR", str(BASE_DIR / "backups")))
+KEEP_LAST = int(os.getenv("BACKUP_KEEP", "14"))
 
 #: Windows and POSIX locations where the MySQL client tools usually live.
 _TOOL_DIRS = [
@@ -65,7 +65,23 @@ def find_tool(name):
 
 
 def read_config():
-    """Connection settings from the environment (.env is loaded at import)."""
+    """Connection settings from environment (.env loaded at import).
+
+    Supports DATABASE_URL (mysql:// or mysql+pymysql://) or DB_* variables.
+    """
+    url = (os.getenv("DATABASE_URL") or "").strip()
+    if url:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+        name = (parsed.path or "").lstrip("/") or os.getenv("DB_NAME", "money_tracker")
+        return {
+            "host": parsed.hostname or os.getenv("DB_HOST", "127.0.0.1"),
+            "port": str(parsed.port or os.getenv("DB_PORT", "3306")),
+            "user": parsed.username or os.getenv("DB_USER", "root"),
+            "password": parsed.password or os.getenv("DB_PASSWORD") or "",
+            "name": name,
+        }
     return {
         "host": os.getenv("DB_HOST", "127.0.0.1"),
         "port": os.getenv("DB_PORT", "3306"),
