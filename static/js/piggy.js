@@ -45,14 +45,28 @@
   document.addEventListener("click", function (event) {
     var btn = event.target.closest && event.target.closest("[data-statement-action]");
     if (!btn) return;
-    event.preventDefault();
     var action = btn.getAttribute("data-statement-action");
     var url = buildStatementUrl(action === "preview");
-    if (action === "preview") {
-      window.open(url, "_blank", "noopener");
+
+    // Use native link navigation when possible (avoids popup blockers for preview).
+    if (btn.tagName === "A") {
+      btn.setAttribute("href", url);
+      if (action === "preview") {
+        btn.setAttribute("target", "_blank");
+        btn.setAttribute("rel", "noopener");
+      } else {
+        btn.removeAttribute("target");
+      }
       return;
     }
-    window.location.href = url;
+
+    event.preventDefault();
+    if (action === "preview") {
+      var opened = window.open(url, "_blank", "noopener");
+      if (!opened) window.location.assign(url);
+      return;
+    }
+    window.location.assign(url);
   });
 
   /* ---------- entry dialog prefill / reset ---------- */

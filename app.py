@@ -1771,17 +1771,23 @@ def export_transactions_json():
 
 @app.route("/export/backup.sql")
 def export_backup_sql():
-    """Download a full mysqldump of the database."""
+    """Download a full database dump (MySQL or PostgreSQL)."""
     import backup as backup_tool
 
     try:
-        data = backup_tool.dump_to_bytes()
-    except Exception as exc:  # noqa: BLE001 - report, never 500 silently
-        flash(f"Could not create the backup: {exc}", "error")
+        config = backup_tool.read_config()
+        data = backup_tool.dump_to_bytes(config=config)
+    except Exception as exc:  # noqa: BLE001 - report, never leak tool errors
+        try:
+            detail = backup_tool._mask_credentials(exc, backup_tool.read_config())
+        except Exception:  # noqa: BLE001 - never let logging break the response
+            detail = "unexpected error"
+        app.logger.error("Backup export failed: %s", detail)
+        flash("Could not create the backup. Check the server logs for details.", "error")
         return redirect(url_for("transactions"))
 
     stamp = date.today().strftime("%Y%m%d_%H%M%S")
-    name = os.getenv("DB_NAME", "money_tracker")
+    name = config["name"]
     return Response(
         data,
         mimetype="application/sql",
@@ -1820,7 +1826,11 @@ def run_startup_backup():
             print(f"  removed old backup: {old.name}")
         return target
     except Exception as exc:  # noqa: BLE001 - a failed backup must not stop the app
-        print(f"WARNING: startup backup FAILED: {exc}", flush=True)
+        try:
+            detail = backup_tool._mask_credentials(exc, backup_tool.read_config())
+        except Exception:  # noqa: BLE001 - never let logging break startup
+            detail = "unexpected error"
+        print(f"WARNING: startup backup FAILED: {detail}", flush=True)
         return None
 
 

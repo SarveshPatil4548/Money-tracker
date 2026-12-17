@@ -1,10 +1,10 @@
 # MoneyWise
 
-MoneyWise is a Flask + MySQL money tracker (Jinja2 templates + vanilla JS/CSS).
+MoneyWise is a Flask money tracker (Jinja2 templates + vanilla JS/CSS). Local development uses MySQL; Render deployments use PostgreSQL.
 
 ## Main stack
 - Backend: Python 3 + Flask 3 (`app.py`, `wsgi.py`)
-- DB: MySQL 8 + SQLAlchemy/Flask-SQLAlchemy + PyMySQL (`db.py`, `schema.sql`)
+- DB: MySQL 8 (local) or PostgreSQL (Render) via SQLAlchemy/Flask-SQLAlchemy (`db.py`); PyMySQL + psycopg drivers. `schema.sql` is the MySQL reference schema.
 - Frontend: Jinja2 templates (`templates/`) + static JS/CSS (`static/`)
 - PDF statements: ReportLab, qrcode, Pillow, PyMuPDF
 - Tests: pytest (`tests/`)
@@ -27,8 +27,9 @@ Open http://localhost:5000
 ## Environment variables
 
 See `.env.example`. Supported DB config:
-- `DATABASE_URL` (recommended for production/managed MySQL), or
-- `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`
+- `DATABASE_URL` (managed/production): the URL scheme selects the backend when `DB_BACKEND` is unset — `mysql://`/`mysql+pymysql://` for MySQL, `postgres://`/`postgresql://`/`postgresql+psycopg://` for PostgreSQL. Render supplies a `postgres://` URL; the app normalizes it.
+- `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` (local/dev; MySQL by default, or PostgreSQL with `DB_BACKEND=postgresql`).
+- `DB_BACKEND` is optional and only overrides the scheme-derived backend. No SQLite/other fallback exists.
 
 Important production vars:
 - `APP_ENV=production`
@@ -39,13 +40,23 @@ Important production vars:
 
 ## Tests
 
-Tests use a separate MySQL DB (`money_tracker_test` by default) and refuse production DB names.
+Tests use a separate DB (`money_tracker_test` by default) and refuse any target other than that designated test database, including when `DATABASE_URL` is set. MySQL is the default; set `DB_BACKEND=postgresql` (with local PostgreSQL `DB_*` values or a `postgresql://.../money_tracker_test` URL) to run the same suite on PostgreSQL.
 
 ```powershell
 $env:TESTING='1'
 $env:DB_HOST='localhost'; $env:DB_PORT='3306'; $env:DB_USER='root'; $env:DB_PASSWORD='<local-db-password>'
 .\.venv\Scripts\python.exe -m pytest tests -v
 ```
+
+## Production (Render Free Web Service + Render Free PostgreSQL)
+
+Render PostgreSQL is the deployment database; local MySQL remains supported. Full setup: `deployment/render/README.md`.
+
+- Build command: `python -m pip install -r requirements.txt`
+- Start command: `gunicorn wsgi:app --bind 0.0.0.0:$PORT`
+- Required env: `FLASK_SECRET_KEY`, `DATABASE_URL` (Render PostgreSQL URL), `APP_ENV=production`
+- Health check path: `/healthz` (liveness) or `/health` / `/readyz` (database reachability)
+- Startup creates only missing tables and applies idempotent upgrades; it never drops tables or deletes rows. Set `RUN_STARTUP_BACKUP=false` on Render.
 
 ## Production (Oracle Cloud)
 
@@ -70,4 +81,4 @@ python scripts\restore.py backups\<file>.sql --target money_tracker_test --dry-r
 python scripts\restore.py backups\<file>.sql --target money_tracker_test
 ```
 
-Production backup/restore details: `deployment/oracle/README.md`.
+The backup/restore tools support both backends: MySQL uses `mysqldump`/`mysql`; PostgreSQL uses `pg_dump`/`psql`, with passwords supplied only via `MYSQL_PWD`/`PGPASSWORD`. Production backup/restore details: `deployment/oracle/README.md` (MySQL) and `deployment/render/README.md` (PostgreSQL).

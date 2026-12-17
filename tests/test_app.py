@@ -192,8 +192,9 @@ def test_backup_download(app, client):
     response = client.get("/export/backup.sql")
     assert response.status_code == 200
     body = response.get_data(as_text=True)
-    assert "CREATE TABLE" in body
-    assert "money_tracker_test" in body
+    assert "CREATE TABLE" in body.upper()
+    assert "transactions" in body.lower()
+    assert "Potatoes" in body
 
 
 def test_health_endpoint(app, client):

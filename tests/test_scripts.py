@@ -36,9 +36,9 @@ def test_dump_contains_the_schema_and_the_rows(app):
 
     data = backup_tool.dump_to_bytes(db_name="money_tracker_test")
     text = data.decode("utf-8", "replace")
-    assert "CREATE TABLE `transactions`" in text
+    assert "CREATE TABLE" in text.upper()
+    assert "transactions" in text.lower()
     assert "Potatoes" in text
-    assert "money_tracker_test" in text
 
 
 def test_the_dump_never_contains_the_password(app):
@@ -69,7 +69,7 @@ def test_old_backups_are_pruned(app, tmp_path):
 
 
 def test_the_password_is_never_passed_on_the_command_line(app, monkeypatch):
-    """The password must travel via MYSQL_PWD, not in argv."""
+    """The password must travel via env, not in argv."""
     seen = {}
 
     class FakeResult:
@@ -85,7 +85,11 @@ def test_the_password_is_never_passed_on_the_command_line(app, monkeypatch):
     monkeypatch.setattr(backup_tool.subprocess, "run", fake_run)
     backup_tool.dump_to_bytes(db_name="money_tracker_test")
     assert all("password" not in part.lower() for part in seen["cmd"])
-    assert seen["env"].get("MYSQL_PWD") == os.environ.get("DB_PASSWORD")
+    backend = (backup_tool.read_config().get("backend") or "mysql").lower()
+    if backend == "postgresql":
+        assert seen["env"].get("PGPASSWORD") == os.environ.get("DB_PASSWORD")
+    else:
+        assert seen["env"].get("MYSQL_PWD") == os.environ.get("DB_PASSWORD")
 
 
 # ---------------------------------------------------------------------------

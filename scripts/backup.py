@@ -1,20 +1,25 @@
-"""Create timestamped mysqldump backups of the Money Tracker database.
+"""Create timestamped database backups for Money Tracker.
+
+Supports the existing MySQL local-dev workflow (mysqldump) and PostgreSQL
+(pg_dump) for Render deployment.
 
 Usage:
-    python scripts/backup.py                 # back up DB_NAME from .env
+    python scripts/backup.py                 # back up configured DB from env/.env
     python scripts/backup.py --db money_tracker_test
     python scripts/backup.py --keep 30
 
-The MySQL password is read only from .env (or the environment) and is never
-printed, never written to the dump and never passed on a command line.
+Passwords are read only from env/.env and are never printed and never passed on
+command-line arguments.
 """
 
 import argparse
 import glob
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
@@ -26,11 +31,15 @@ load_dotenv(BASE_DIR / ".env", override=False)
 DEFAULT_BACKUP_DIR = Path(os.getenv("BACKUP_DIR", str(BASE_DIR / "backups")))
 KEEP_LAST = int(os.getenv("BACKUP_KEEP", "14"))
 
-#: Windows and POSIX locations where the MySQL client tools usually live.
+#: Common locations for MySQL/PostgreSQL client tools.
 _TOOL_DIRS = [
     r"C:\Program Files\MySQL\MySQL Server 8.0\bin",
     r"C:\Program Files\MySQL\MySQL Server 8.4\bin",
     r"C:\Program Files\MySQL\MySQL Server 8.0",
+    r"C:\Program Files\PostgreSQL\17\bin",
+    r"C:\Program Files\PostgreSQL\16\bin",
+    r"C:\Program Files\PostgreSQL\15\bin",
+    r"C:\Program Files\PostgreSQL\19\bin",
     "/usr/local/mysql/bin",
     "/usr/bin",
     "/usr/local/bin",
@@ -38,8 +47,17 @@ _TOOL_DIRS = [
 ]
 
 
+def _normalize_backend(value):
+    raw = (value or "").strip().lower()
+    if raw in ("", "mysql"):
+        return "mysql"
+    if raw in ("postgres", "postgresql", "psql", "pg"):
+        return "postgresql"
+    return raw
+
+
 def find_tool(name):
-    """Locate a MySQL client executable (mysqldump, mysql, ...)."""
+    """Locate a database client executable."""
     exe = f"{name}.exe" if os.name == "nt" else name
 
     from shutil import which
@@ -52,9 +70,9 @@ def find_tool(name):
         if candidate.exists():
             return str(candidate)
 
-    # last resort: any MySQL Server x.y install directory
     for pattern in (
         r"C:\Program Files\MySQL\MySQL Server *\bin",
+        r"C:\Program Files\PostgreSQL\*\bin",
         "/usr/local/mysql*/bin",
     ):
         for directory in glob.glob(pattern):
@@ -64,66 +82,120 @@ def find_tool(name):
     return None
 
 
+def _mask_credentials(message, config=None):
+    """Remove credentials (plain and URL-encoded) from any tool error text."""
+    text = str(message)
+    config = config or {}
+    password = config.get("password") or ""
+    if password:
+        for form in (password, quote(password), quote_plus(password), unquote(password)):
+            if form:
+                text = text.replace(form, "***")
+    return re.sub(r"(://[^:/@\s]+:)[^@\s]+@", r"\1***@", text)
+
+
 def read_config():
     """Connection settings from environment (.env loaded at import).
 
-    Supports DATABASE_URL (mysql:// or mysql+pymysql://) or DB_* variables.
+    Supports DATABASE_URL (mysql/postgresql) or DB_* variables. Credentials in
+    a URL are percent-decoded because they are passed to libpq/libmysql via
+    environment variables. sslmode is taken from the URL query first, then
+    DB_SSLMODE.
     """
     url = (os.getenv("DATABASE_URL") or "").strip()
     if url:
-        from urllib.parse import urlparse
-
         parsed = urlparse(url)
-        name = (parsed.path or "").lstrip("/") or os.getenv("DB_NAME", "money_tracker")
+        scheme = (parsed.scheme or "").lower()
+        if scheme in ("postgres", "postgresql", "postgresql+psycopg", "postgresql+psycopg2"):
+            backend = "postgresql"
+        elif scheme in ("mysql", "mysql+pymysql"):
+            backend = "mysql"
+        else:
+            backend = _normalize_backend(os.getenv("DB_BACKEND") or "mysql")
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        name = (
+            unquote((parsed.path or "").lstrip("/"))
+            or os.getenv("DB_NAME", "money_tracker")
+        )
+        default_port = "5432" if backend == "postgresql" else "3306"
+        sslmode = query.get("sslmode") or (os.getenv("DB_SSLMODE") or "").strip()
         return {
-            "host": parsed.hostname or os.getenv("DB_HOST", "127.0.0.1"),
-            "port": str(parsed.port or os.getenv("DB_PORT", "3306")),
-            "user": parsed.username or os.getenv("DB_USER", "root"),
-            "password": parsed.password or os.getenv("DB_PASSWORD") or "",
+            "backend": backend,
+            "host": unquote(parsed.hostname or os.getenv("DB_HOST", "127.0.0.1")),
+            "port": str(parsed.port or os.getenv("DB_PORT", default_port)),
+            "user": unquote(parsed.username or os.getenv("DB_USER", "postgres" if backend == "postgresql" else "root")),
+            "password": unquote(parsed.password) if parsed.password else (os.getenv("DB_PASSWORD") or ""),
             "name": name,
+            "sslmode": sslmode,
         }
+
+    backend = _normalize_backend(os.getenv("DB_BACKEND") or "mysql")
+    default_port = "5432" if backend == "postgresql" else "3306"
+    default_user = "postgres" if backend == "postgresql" else "root"
     return {
+        "backend": backend,
         "host": os.getenv("DB_HOST", "127.0.0.1"),
-        "port": os.getenv("DB_PORT", "3306"),
-        "user": os.getenv("DB_USER", "root"),
+        "port": os.getenv("DB_PORT", default_port),
+        "user": os.getenv("DB_USER", default_user),
         "password": os.getenv("DB_PASSWORD") or "",
         "name": os.getenv("DB_NAME", "money_tracker"),
+        "sslmode": (os.getenv("DB_SSLMODE") or "").strip(),
     }
 
 
 def dump_to_bytes(db_name=None, config=None):
-    """Run mysqldump and return the dump as bytes.
+    """Run a database dump and return it as bytes.
 
-    The password is passed through the MYSQL_PWD environment variable so it
-    never appears in the process command line.
+    MySQL: uses mysqldump with MYSQL_PWD env.
+    PostgreSQL: uses pg_dump with PGPASSWORD env.
+    Passwords never appear in command-line arguments.
     """
     config = config or read_config()
     db_name = db_name or config["name"]
-    mysqldump = find_tool("mysqldump")
-    if not mysqldump:
-        raise RuntimeError(
-            "mysqldump was not found. Install the MySQL Server client tools "
-            "or add them to PATH."
+    backend = config.get("backend") or "mysql"
+    tool_name = "pg_dump" if backend == "postgresql" else "mysqldump"
+    tool = find_tool(tool_name)
+    if not tool:
+        hint = (
+            "Install PostgreSQL client tools (pg_dump) and add them to PATH."
+            if backend == "postgresql"
+            else "Install the MySQL Server client tools or add them to PATH."
         )
+        raise RuntimeError(f"{tool_name} was not found. {hint}")
 
-    cmd = [
-        mysqldump,
-        f"--host={config['host']}",
-        f"--port={config['port']}",
-        f"--user={config['user']}",
-        "--single-transaction",
-        "--quick",
-        "--routines",
-        "--triggers",
-        "--events",
-        "--set-gtid-purged=OFF",
-        "--default-character-set=utf8mb4",
-        "--databases",
-        db_name,
-    ]
-
-    env = dict(os.environ)
-    env["MYSQL_PWD"] = config["password"]
+    if backend == "postgresql":
+        cmd = [
+            tool,
+            f"--host={config['host']}",
+            f"--port={config['port']}",
+            f"--username={config['user']}",
+            "--format=plain",
+            "--no-owner",
+            "--no-privileges",
+            "--dbname=" + db_name,
+        ]
+        env = dict(os.environ)
+        env["PGPASSWORD"] = config.get("password") or ""
+        if config.get("sslmode"):
+            env["PGSSLMODE"] = config["sslmode"]
+    else:
+        cmd = [
+            tool,
+            f"--host={config['host']}",
+            f"--port={config['port']}",
+            f"--user={config['user']}",
+            "--single-transaction",
+            "--quick",
+            "--routines",
+            "--triggers",
+            "--events",
+            "--set-gtid-purged=OFF",
+            "--default-character-set=utf8mb4",
+            "--databases",
+            db_name,
+        ]
+        env = dict(os.environ)
+        env["MYSQL_PWD"] = config.get("password") or ""
 
     result = subprocess.run(
         cmd,
@@ -133,12 +205,12 @@ def dump_to_bytes(db_name=None, config=None):
         check=False,
     )
     if result.returncode != 0:
-        message = result.stderr.decode("utf-8", "replace").strip()
-        if config["password"]:
-            message = message.replace(config["password"], "***")
-        raise RuntimeError(f"mysqldump failed: {message}")
+        message = _mask_credentials(
+            result.stderr.decode("utf-8", "replace").strip(), config
+        )
+        raise RuntimeError(f"{tool_name} failed: {message}")
     if not result.stdout.strip():
-        raise RuntimeError("mysqldump produced an empty dump.")
+        raise RuntimeError(f"{tool_name} produced an empty dump.")
     return result.stdout
 
 
@@ -187,7 +259,7 @@ def main():
             db_name=args.db, keep=args.keep, backup_dir=args.dir
         )
     except Exception as exc:
-        print(f"BACKUP FAILED: {exc}")
+        print(f"BACKUP FAILED: {_mask_credentials(exc, read_config())}")
         return 1
 
     size_kb = target.stat().st_size / 1024

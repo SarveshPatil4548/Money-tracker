@@ -133,6 +133,8 @@ def test_connection_url_is_always_mysql():
 
 
 def test_missing_env_fails_loudly(monkeypatch):
+    # This test is specifically about the DB_* configuration path.
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     for var in ("DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("TESTING", raising=False)
@@ -145,6 +147,8 @@ def test_startup_refuses_when_mysql_is_unreachable(monkeypatch):
     """A bad host must raise DatabaseUnavailable, never fall back to SQLite."""
     from sqlalchemy.exc import OperationalError
 
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DB_BACKEND", "mysql")
     monkeypatch.setenv("DB_HOST", "127.0.0.1")
     monkeypatch.setenv("DB_PORT", "1")
     monkeypatch.setenv("DB_USER", "nobody")

@@ -81,8 +81,8 @@
                 </div>
                 <label class="check"><input type="checkbox" id="stmt-missed" checked> Highlight missed days</label>
                 <div class="actions" style="margin-top:8px;">
-                    <button type="button" class="btn btn-secondary" data-statement-action="preview"><i data-lucide="eye"></i> Preview</button>
-                    <button type="button" class="btn" data-statement-action="download"><i data-lucide="download"></i> Generate &amp; save</button>
+                    <a class="btn btn-secondary" data-statement-action="preview" href="{{ url_for('export_piggy_pdf', month=month, preview=1) }}" target="_blank" rel="noopener"><i data-lucide="eye"></i> Preview</a>
+                    <a class="btn" data-statement-action="download" href="{{ url_for('export_piggy_pdf', month=month) }}"><i data-lucide="download"></i> Generate &amp; save</a>
                 </div>
             </div>
         </details>

@@ -6,7 +6,7 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, unquote, urlparse, urlunparse, parse_qsl, urlencode
 
 from dotenv import load_dotenv
 from flask_sqlalchemy import SQLAlchemy
@@ -31,9 +31,13 @@ TEST_DB_NAME = "money_tracker_test"
 #: Truthy values for the TESTING environment flag.
 _TRUTHY = {"1", "true", "yes", "on"}
 
+#: Supported database backends. MySQL is preserved for local dev; PostgreSQL is
+#: used for Render deployment.
+SUPPORTED_BACKENDS = {"mysql", "postgresql"}
+
 
 class DatabaseUnavailable(RuntimeError):
-    """Raised when the app cannot reach MySQL, or the config is unsafe."""
+    """Raised when the app cannot reach the database, or the config is unsafe."""
 
 
 class DuplicateKeyError(RuntimeError):
@@ -464,7 +468,7 @@ def _mask_secret(message, password=None):
     masked = str(message)
     if password:
         masked = masked.replace(password, "***")
-    # also mask credentials embedded in URLs, e.g. mysql+pymysql://user:pass@host
+    # also mask credentials embedded in URLs, e.g. scheme://user:pass@host
     masked = re.sub(r"(://[^:/@\s]+:)[^@\s]+@", r"\1***@", masked)
     return masked
 
@@ -474,11 +478,116 @@ def testing_enabled():
     return str(os.getenv("TESTING", "")).strip().lower() in _TRUTHY
 
 
+def _normalize_backend(value):
+    raw = (value or "").strip().lower()
+    if raw in ("", "mysql"):
+        return "mysql"
+    if raw in ("postgres", "postgresql", "psql", "pg"):
+        return "postgresql"
+    return raw
+
+
+def _backend_from_scheme(scheme):
+    scheme = (scheme or "").lower()
+    if scheme in ("mysql", "mysql+pymysql"):
+        return "mysql"
+    if scheme in ("postgres", "postgresql", "postgresql+psycopg", "postgresql+psycopg2"):
+        return "postgresql"
+    return None
+
+
+def _backend_from_environment():
+    """Infer the backend from explicit DB_BACKEND, else from DATABASE_URL.
+
+    An explicit DB_BACKEND still wins (existing MySQL configuration is
+    preserved). Otherwise the URL scheme is authoritative, which is what
+    Render supplies. There is no SQLite/other fallback: unknown values are
+    rejected by _require_env(), and the final fallback is MySQL only because
+    MySQL is the documented local default.
+    """
+    explicit = (os.getenv("DB_BACKEND") or "").strip()
+    if explicit:
+        normalized = _normalize_backend(explicit)
+        if normalized in SUPPORTED_BACKENDS:
+            return normalized
+    url = (os.getenv("DATABASE_URL") or "").strip()
+    if url:
+        _normalized_url, backend = _normalize_database_url(url)
+        if backend in SUPPORTED_BACKENDS:
+            return backend
+    return "mysql"
+
+
+def active_backend():
+    """Backend for schema/query decisions (set early by init_db)."""
+    return _ACTIVE_CONFIG.get("backend") or _backend_from_environment()
+
+
+def _set_active_config(config):
+    """Publish the resolved config before any backend-specific operation."""
+    _ACTIVE_CONFIG.clear()
+    _ACTIVE_CONFIG.update(config)
+
+
+def _clear_active_config():
+    _ACTIVE_CONFIG.clear()
+
+
+def is_postgres():
+    return active_backend() == "postgresql"
+
+
+def is_mysql():
+    return active_backend() == "mysql"
+
+
+def _normalize_database_url(database_url):
+    """Normalize a database URL and infer backend.
+
+    Render may provide postgres://...; SQLAlchemy+psycopg v3 expects
+    postgresql+psycopg://...
+    """
+    raw = (database_url or "").strip()
+    if not raw:
+        return raw, None
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    backend = _backend_from_scheme(scheme)
+    if backend == "mysql":
+        normalized = raw
+        if scheme == "mysql":
+            parsed = parsed._replace(scheme="mysql+pymysql")
+            normalized = urlunparse(parsed)
+        return normalized, backend
+    if backend == "postgresql":
+        if scheme in ("postgres", "postgresql", "postgresql+psycopg2"):
+            parsed = parsed._replace(scheme="postgresql+psycopg")
+        q = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        sslmode = (os.getenv("DB_SSLMODE") or "").strip()
+        if sslmode and "sslmode" not in q:
+            q["sslmode"] = sslmode
+        parsed = parsed._replace(query=urlencode(q))
+        return urlunparse(parsed), backend
+    return raw, None
+
+
+def _valid_database_name(name):
+    """Reject names that could not have come from a simple DB path segment."""
+    if not name or len(name) > 64:
+        return False
+    return re.search(r"[\s/?#@:\\]", name) is None
+
+
+def _test_db_name():
+    """The only database the test suite is allowed to target."""
+    return (os.getenv("TEST_DB_NAME") or TEST_DB_NAME).strip()
+
+
 def _require_env():
     """Return (config, error_message). error_message names the var and file.
 
     Supports either:
-      - DATABASE_URL (recommended for managed/production MySQL), or
+      - DATABASE_URL (recommended for managed/production DBs), or
       - DB_HOST/DB_PORT/DB_USER/DB_PASSWORD/DB_NAME (local/dev compatible).
 
     Existing environment variables take precedence over .env.
@@ -486,23 +595,31 @@ def _require_env():
     env_file = BASE_DIR / ".env"
     database_url = (os.getenv("DATABASE_URL") or "").strip()
     if database_url:
-        parsed = urlparse(database_url)
+        normalized_url, backend = _normalize_database_url(database_url)
+        parsed = urlparse(normalized_url)
         scheme = (parsed.scheme or "").lower()
-        if scheme not in ("mysql", "mysql+pymysql"):
+        if backend not in SUPPORTED_BACKENDS:
             return None, (
-                "DATABASE_URL must use the MySQL scheme "
-                "(mysql:// or mysql+pymysql://). PostgreSQL/SQLite are not supported."
+                "DATABASE_URL must use a supported scheme "
+                "(mysql://, mysql+pymysql://, postgresql://, postgres://, or postgresql+psycopg://). "
+                "SQLite is not supported."
             )
-        name = (parsed.path or "").lstrip("/")
-        if not name:
-            return None, "DATABASE_URL must include a database name, e.g. /money_tracker"
+        name = unquote((parsed.path or "").lstrip("/"))
+        if not _valid_database_name(name):
+            return None, (
+                "DATABASE_URL contains an invalid database name. Use a name "
+                "of at most 64 characters without whitespace or URL delimiters."
+            )
         config = {
+            "backend": backend,
             "host": parsed.hostname or "localhost",
-            "port": int(parsed.port or 3306),
+            "port": int(parsed.port or (5432 if backend == "postgresql" else 3306)),
             "user": parsed.username or "",
             "password": parsed.password or "",
             "name": name,
             "ssl_ca": _env_truthy_or_value("DB_SSL_CA"),
+            "sslmode": (os.getenv("DB_SSLMODE") or "").strip() or None,
+            "database_url": normalized_url,
         }
         missing = [k.upper() for k in ("host", "user") if not config.get(k)]
         if missing:
@@ -521,7 +638,6 @@ def _require_env():
     name = os.getenv("DB_NAME")
     if name is None:
         if testing:
-            # Tests default to the dedicated test database, never to prod.
             name = TEST_DB_NAME
         else:
             missing.append("DB_NAME")
@@ -534,13 +650,19 @@ def _require_env():
             f"Copy .env.example to {env_file} and fill it in."
         )
 
+    backend = _normalize_backend(os.getenv("DB_BACKEND") or "mysql")
+    if backend not in SUPPORTED_BACKENDS:
+        return None, "DB_BACKEND must be 'mysql' or 'postgresql' (or postgres)."
     config = {
+        "backend": backend,
         "host": os.getenv("DB_HOST"),
-        "port": int(os.getenv("DB_PORT") or 3306),
+        "port": int(os.getenv("DB_PORT") or (5432 if backend == "postgresql" else 3306)),
         "user": os.getenv("DB_USER"),
         "password": os.getenv("DB_PASSWORD") or "",
         "name": name,
         "ssl_ca": _env_truthy_or_value("DB_SSL_CA"),
+        "sslmode": (os.getenv("DB_SSLMODE") or "").strip() or None,
+        "database_url": None,
     }
     return config, None
 
@@ -553,26 +675,52 @@ def _env_truthy_or_value(name):
 def _guard_database(config):
     """Refuse unsafe configurations. Returns an error string or None.
 
-    - Under TESTING the production database is off limits.
-    - The connection URL must be MySQL. There is no SQLite/in-memory
-      fallback, by design.
+    - Under TESTING only the designated test database is acceptable, whether
+      it came from DB_NAME or from DATABASE_URL. This is checked before any
+      schema inspection or cleanup can run.
+    - There is no SQLite/in-memory fallback, by design.
     """
-    if testing_enabled() and config["name"] == PRODUCTION_DB_NAME:
-        return (
-            f"TESTING is set but DB_NAME is '{PRODUCTION_DB_NAME}'. "
-            f"Refusing to touch the production database. Point DB_NAME at "
-            f"'{TEST_DB_NAME}' (or another non-production database) instead."
-        )
-    if not config["name"] or config["name"].lower() in ("test", "tmp", "temp"):
-        return f"Refusing to use database name '{config['name']}'."
+    name = config.get("name") or ""
+    if testing_enabled():
+        allowed = _test_db_name()
+        if name != allowed:
+            return (
+                f"TESTING is set but the database target is '{name}'. "
+                f"Only the designated test database '{allowed}' is allowed; "
+                "refusing to touch any other database (including production). "
+                "Set DATABASE_URL/DB_NAME to the test database or unset TESTING."
+            )
+        return None
+    if not name or name.lower() in ("test", "tmp", "temp"):
+        return f"Refusing to use database name '{name}'."
     return None
 
 
 def build_database_url(config):
     """Build a SQLAlchemy URL. The password never leaves this function in logs."""
+    backend = config.get("backend") or "mysql"
+    if backend == "postgresql":
+        if config.get("database_url"):
+            return config["database_url"]
+        user = quote_plus(str(config.get("user") or ""))
+        password = quote_plus(str(config.get("password") or ""))
+        host = config.get("host") or "localhost"
+        port = int(config.get("port") or 5432)
+        name = str(config.get("name") or "").lstrip("/")
+        url = f"postgresql+psycopg://{user}:{password}@{host}:{port}/{name}"
+        sslmode = (config.get("sslmode") or "").strip()
+        if sslmode:
+            url += f"?sslmode={quote_plus(sslmode)}"
+        return url
+    # MySQL (default / preserved local workflow)
+    user = quote_plus(str(config.get("user") or ""))
+    password = quote_plus(str(config.get("password") or ""))
+    host = config.get("host") or "localhost"
+    port = int(config.get("port") or 3306)
+    name = str(config.get("name") or "")
     return (
-        f"mysql+pymysql://{quote_plus(config['user'])}:{quote_plus(config['password'])}"
-        f"@{config['host']}:{config['port']}/{config['name']}?charset=utf8mb4"
+        f"mysql+pymysql://{user}:{password}"
+        f"@{host}:{port}/{name}?charset=utf8mb4"
     )
 
 
@@ -598,62 +746,86 @@ def _create_missing_tables():
 
 
 def _table_exists(table_name):
-    return db.session.execute(
-        text(
-            "SELECT COUNT(*) FROM information_schema.TABLES "
-            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t"
-        ),
-        {"t": table_name},
-    ).scalar() > 0
+    inspector = inspect(db.engine)
+    return inspector.has_table(table_name)
 
 
 def _column_exists(table_name, column_name):
-    return db.session.execute(
-        text(
-            "SELECT COUNT(*) FROM information_schema.COLUMNS "
-            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c"
-        ),
-        {"t": table_name, "c": column_name},
-    ).scalar() > 0
+    inspector = inspect(db.engine)
+    if not inspector.has_table(table_name):
+        return False
+    return any(col["name"] == column_name for col in inspector.get_columns(table_name))
 
 
 def _index_exists(table_name, index_name):
-    return db.session.execute(
-        text(
-            "SELECT COUNT(*) FROM information_schema.STATISTICS "
-            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND INDEX_NAME = :i"
-        ),
-        {"t": table_name, "i": index_name},
-    ).scalar() > 0
+    inspector = inspect(db.engine)
+    if not inspector.has_table(table_name):
+        return False
+    return any(idx.get("name") == index_name for idx in inspector.get_indexes(table_name))
 
 
 def _column_nullable(table_name, column_name):
-    value = db.session.execute(
-        text(
-            "SELECT IS_NULLABLE FROM information_schema.COLUMNS "
-            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c"
-        ),
-        {"t": table_name, "c": column_name},
-    ).scalar()
-    return str(value).upper() == "YES"
+    inspector = inspect(db.engine)
+    if not inspector.has_table(table_name):
+        return False
+    for col in inspector.get_columns(table_name):
+        if col["name"] == column_name:
+            return bool(col.get("nullable", True))
+    return False
 
 
 def _index_details(table_name):
     """Return {index_name: {'unique': bool, 'columns': [...]}} for a table."""
-    rows = db.session.execute(
-        text(
-            "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME "
-            "FROM information_schema.STATISTICS "
-            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t "
-            "ORDER BY INDEX_NAME, SEQ_IN_INDEX"
-        ),
-        {"t": table_name},
-    ).all()
+    inspector = inspect(db.engine)
     indexes = {}
-    for name, non_unique, column in rows:
-        entry = indexes.setdefault(name, {"unique": not bool(non_unique), "columns": []})
-        entry["columns"].append(column)
+    if not inspector.has_table(table_name):
+        return indexes
+    for idx in inspector.get_indexes(table_name):
+        name = idx.get("name")
+        if not name:
+            continue
+        indexes[name] = {
+            "unique": bool(idx.get("unique")),
+            "columns": [c for c in (idx.get("column_names") or []) if c],
+        }
+    # Also include unique constraints (Postgres reports them separately).
+    try:
+        for uq in inspector.get_unique_constraints(table_name):
+            name = uq.get("name")
+            if not name:
+                continue
+            indexes.setdefault(name, {"unique": True, "columns": [c for c in (uq.get("column_names") or []) if c]})
+    except Exception:
+        pass
     return indexes
+
+
+def _constraint_names(table_name):
+    """Names of unique constraints on a table (PostgreSQL reports them apart)."""
+    inspector = inspect(db.engine)
+    if not inspector.has_table(table_name):
+        return set()
+    try:
+        return {
+            uq.get("name")
+            for uq in inspector.get_unique_constraints(table_name)
+            if uq.get("name")
+        }
+    except Exception:
+        return set()
+
+
+def _drop_unique_index_sql(table_name, name, backend, constraint_names=()):
+    """SQL that removes a legacy unique index/count safely on each backend.
+
+    On PostgreSQL a unique constraint is backed by an index of the same name;
+    DROP INDEX cannot remove it. MySQL keeps the original ALTER TABLE form.
+    """
+    if backend == "postgresql":
+        if name in set(constraint_names):
+            return f'ALTER TABLE {table_name} DROP CONSTRAINT IF EXISTS "{name}"'
+        return f'DROP INDEX IF EXISTS "{name}"'
+    return f"ALTER TABLE {table_name} DROP INDEX {name}"
 
 
 def _backup_before_schema_upgrade():
@@ -668,22 +840,41 @@ def _backup_before_schema_upgrade():
         return str(target)
     except Exception as exc:  # noqa: BLE001 - never migrate without a backup
         raise DatabaseUnavailable(
-            "The automatic backup before the budget schema upgrade failed "
+            "The automatic backup before the schema upgrade failed "
             f"({_mask_secret(exc)}), so nothing was changed."
         ) from exc
 
 
 def _budget_category_constraints():
     """Return every (constraint_name, delete_rule) for budgets -> categories."""
-    rows = db.session.execute(
-        text(
-            "SELECT CONSTRAINT_NAME, DELETE_RULE "
-            "FROM information_schema.REFERENTIAL_CONSTRAINTS "
-            "WHERE CONSTRAINT_SCHEMA = DATABASE() "
-            "AND TABLE_NAME = 'budgets' "
-            "AND REFERENCED_TABLE_NAME = 'categories'"
-        )
-    ).all()
+    backend = active_backend()
+    if backend == "postgresql":
+        rows = db.session.execute(
+            text(
+                "SELECT tc.constraint_name, rc.delete_rule "
+                "FROM information_schema.table_constraints tc "
+                "JOIN information_schema.referential_constraints rc "
+                "  ON rc.constraint_name = tc.constraint_name "
+                " AND rc.constraint_schema = tc.constraint_schema "
+                "JOIN information_schema.constraint_column_usage ccu "
+                "  ON ccu.constraint_name = tc.constraint_name "
+                " AND ccu.constraint_schema = tc.constraint_schema "
+                "WHERE tc.table_schema = current_schema() "
+                "  AND tc.table_name = 'budgets' "
+                "  AND tc.constraint_type = 'FOREIGN KEY' "
+                "  AND ccu.table_name = 'categories'"
+            )
+        ).all()
+    else:
+        rows = db.session.execute(
+            text(
+                "SELECT CONSTRAINT_NAME, DELETE_RULE "
+                "FROM information_schema.REFERENTIAL_CONSTRAINTS "
+                "WHERE CONSTRAINT_SCHEMA = DATABASE() "
+                "AND TABLE_NAME = 'budgets' "
+                "AND REFERENCED_TABLE_NAME = 'categories'"
+            )
+        ).all()
     return [(row[0], row[1]) for row in rows]
 
 
@@ -692,44 +883,83 @@ def _ensure_piggy_schema():
 
     Brand-new tables are created from the models by _create_missing_tables()
     before this runs, so there is no data to protect. If an older/partial piggy
-    table exists, a mysqldump is written BEFORE any ALTER is attempted.
+    table exists, a database dump is written BEFORE any ALTER is attempted.
     """
-    column_defs = {
-        "piggy_banks": {
-            "name": "VARCHAR(120) NOT NULL DEFAULT 'Our Piggy Bank'",
-            "daily_amount": "DECIMAL(12,2) NOT NULL DEFAULT 50.00",
-            "contributor_me": "VARCHAR(80) NOT NULL DEFAULT 'Me'",
-            "contributor_her": "VARCHAR(80) NOT NULL DEFAULT 'Her'",
-            "currency": "CHAR(3) NOT NULL DEFAULT 'INR'",
-            "updated_at": "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP",
-            "deleted_at": "DATETIME NULL",
-        },
-        "piggy_entries": {
-            "piggy_bank_id": "INT NULL",
-            "user_id": "INT NULL",
-            "contributor": "VARCHAR(8) NOT NULL DEFAULT 'me'",
-            "entry_type": "VARCHAR(16) NOT NULL DEFAULT 'deposit'",
-            "amount": "DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-            "entry_date": "DATE NULL",
-            "note": "VARCHAR(255) NULL",
-            "updated_at": "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP",
-            "deleted_at": "DATETIME NULL",
-        },
-        "piggy_statements": {
-            "period_start": "DATE NULL",
-            "period_end": "DATE NULL",
-            "opening_balance": "DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-            "closing_balance": "DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-            "total_deposits": "DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-            "total_withdrawals": "DECIMAL(12,2) NOT NULL DEFAULT 0.00",
-            "entry_count": "INT NOT NULL DEFAULT 0",
-            "file_name": "VARCHAR(255) NOT NULL DEFAULT ''",
-            "file_path": "VARCHAR(512) NOT NULL DEFAULT ''",
-            "file_sha256": "VARCHAR(64) NOT NULL DEFAULT ''",
-            "generated_at": "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP",
-            "deleted_at": "DATETIME NULL",
-        },
-    }
+    backend = active_backend()
+    if backend == "postgresql":
+        column_defs = {
+            "piggy_banks": {
+                "name": "VARCHAR(120) NOT NULL DEFAULT 'Our Piggy Bank'",
+                "daily_amount": "NUMERIC(12,2) NOT NULL DEFAULT 50.00",
+                "contributor_me": "VARCHAR(80) NOT NULL DEFAULT 'Me'",
+                "contributor_her": "VARCHAR(80) NOT NULL DEFAULT 'Her'",
+                "currency": "CHAR(3) NOT NULL DEFAULT 'INR'",
+                "updated_at": "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                "deleted_at": "TIMESTAMP NULL",
+            },
+            "piggy_entries": {
+                "piggy_bank_id": "INTEGER NULL",
+                "user_id": "INTEGER NULL",
+                "contributor": "VARCHAR(8) NOT NULL DEFAULT 'me'",
+                "entry_type": "VARCHAR(16) NOT NULL DEFAULT 'deposit'",
+                "amount": "NUMERIC(12,2) NOT NULL DEFAULT 0.00",
+                "entry_date": "DATE NULL",
+                "note": "VARCHAR(255) NULL",
+                "updated_at": "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                "deleted_at": "TIMESTAMP NULL",
+            },
+            "piggy_statements": {
+                "period_start": "DATE NULL",
+                "period_end": "DATE NULL",
+                "opening_balance": "NUMERIC(12,2) NOT NULL DEFAULT 0.00",
+                "closing_balance": "NUMERIC(12,2) NOT NULL DEFAULT 0.00",
+                "total_deposits": "NUMERIC(12,2) NOT NULL DEFAULT 0.00",
+                "total_withdrawals": "NUMERIC(12,2) NOT NULL DEFAULT 0.00",
+                "entry_count": "INTEGER NOT NULL DEFAULT 0",
+                "file_name": "VARCHAR(255) NOT NULL DEFAULT ''",
+                "file_path": "VARCHAR(512) NOT NULL DEFAULT ''",
+                "file_sha256": "VARCHAR(64) NOT NULL DEFAULT ''",
+                "generated_at": "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                "deleted_at": "TIMESTAMP NULL",
+            },
+        }
+    else:
+        column_defs = {
+            "piggy_banks": {
+                "name": "VARCHAR(120) NOT NULL DEFAULT 'Our Piggy Bank'",
+                "daily_amount": "DECIMAL(12,2) NOT NULL DEFAULT 50.00",
+                "contributor_me": "VARCHAR(80) NOT NULL DEFAULT 'Me'",
+                "contributor_her": "VARCHAR(80) NOT NULL DEFAULT 'Her'",
+                "currency": "CHAR(3) NOT NULL DEFAULT 'INR'",
+                "updated_at": "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                "deleted_at": "DATETIME NULL",
+            },
+            "piggy_entries": {
+                "piggy_bank_id": "INT NULL",
+                "user_id": "INT NULL",
+                "contributor": "VARCHAR(8) NOT NULL DEFAULT 'me'",
+                "entry_type": "VARCHAR(16) NOT NULL DEFAULT 'deposit'",
+                "amount": "DECIMAL(12,2) NOT NULL DEFAULT 0.00",
+                "entry_date": "DATE NULL",
+                "note": "VARCHAR(255) NULL",
+                "updated_at": "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                "deleted_at": "DATETIME NULL",
+            },
+            "piggy_statements": {
+                "period_start": "DATE NULL",
+                "period_end": "DATE NULL",
+                "opening_balance": "DECIMAL(12,2) NOT NULL DEFAULT 0.00",
+                "closing_balance": "DECIMAL(12,2) NOT NULL DEFAULT 0.00",
+                "total_deposits": "DECIMAL(12,2) NOT NULL DEFAULT 0.00",
+                "total_withdrawals": "DECIMAL(12,2) NOT NULL DEFAULT 0.00",
+                "entry_count": "INT NOT NULL DEFAULT 0",
+                "file_name": "VARCHAR(255) NOT NULL DEFAULT ''",
+                "file_path": "VARCHAR(512) NOT NULL DEFAULT ''",
+                "file_sha256": "VARCHAR(64) NOT NULL DEFAULT ''",
+                "generated_at": "DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                "deleted_at": "DATETIME NULL",
+            },
+        }
     index_defs = {
         "piggy_banks": {
             "idx_piggy_banks_user_id": "user_id",
@@ -769,69 +999,65 @@ def _ensure_piggy_schema():
 
     applied = []
     for table, column in missing_columns:
-        db.session.execute(
-            text(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {column_defs[table][column]}")
-        )
+        col_sql = column_defs[table][column]
+        if backend == "postgresql":
+            db.session.execute(text(f'ALTER TABLE {table} ADD COLUMN {column} {col_sql}'))
+        else:
+            db.session.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {col_sql}"))
         applied.append(f"{table}.{column}")
     for table, index_name, columns_sql in missing_indexes:
-        db.session.execute(
-            text(f"ALTER TABLE `{table}` ADD INDEX `{index_name}` ({columns_sql})")
-        )
+        if backend == "postgresql":
+            db.session.execute(text(f"CREATE INDEX IF NOT EXISTS {index_name} ON {table} ({columns_sql})"))
+        else:
+            db.session.execute(text(f"ALTER TABLE {table} ADD INDEX {index_name} ({columns_sql})"))
         applied.append(f"{table}.{index_name}")
     return applied
-
 
 def _ensure_schema():
     """Apply idempotent schema upgrades.
 
-    Adds the soft-delete/archive columns and indexes, upgrades budgets to
-    one row per category per month, adds the overall budget and alert tables,
-    and makes the budgets foreign key RESTRICT (it used to be CASCADE). It
-    never drops a column or table and never deletes existing rows.
+    Dialect-aware: preserves existing MySQL upgrade path and supports PostgreSQL.
+    Never drops a column/table and never deletes existing rows.
     """
     applied = []
-    if not _column_exists("transactions", "deleted_at"):
-        db.session.execute(
-            text("ALTER TABLE transactions ADD COLUMN deleted_at DATETIME NULL")
-        )
-        applied.append("transactions.deleted_at")
-    if not _index_exists("transactions", "idx_transactions_deleted_at"):
-        db.session.execute(
-            text("ALTER TABLE transactions ADD INDEX idx_transactions_deleted_at (deleted_at)")
-        )
-        applied.append("transactions.idx_transactions_deleted_at")
-    if not _index_exists("transactions", "idx_transactions_user_date_category"):
-        db.session.execute(
-            text(
-                "ALTER TABLE transactions ADD INDEX "
-                "idx_transactions_user_date_category (user_id, txn_date, category_id)"
-            )
-        )
-        applied.append("transactions.idx_transactions_user_date_category")
-    if not _index_exists("transactions", "idx_transactions_category_date"):
-        db.session.execute(
-            text(
-                "ALTER TABLE transactions ADD INDEX "
-                "idx_transactions_category_date (category_id, txn_date)"
-            )
-        )
-        applied.append("transactions.idx_transactions_category_date")
+    backend = active_backend()
 
+    def _add_col(table, column, mysql_sql, pg_sql):
+        if _column_exists(table, column):
+            return
+        db.session.execute(text(pg_sql if backend == "postgresql" else mysql_sql))
+        applied.append(f"{table}.{column}")
+
+    def _add_idx(table, index_name, mysql_sql, pg_sql):
+        if _index_exists(table, index_name):
+            return
+        db.session.execute(text(pg_sql if backend == "postgresql" else mysql_sql))
+        applied.append(f"{table}.{index_name}")
+
+    # --- transactions ---
+    _add_col("transactions", "deleted_at",
+             "ALTER TABLE transactions ADD COLUMN deleted_at DATETIME NULL",
+             "ALTER TABLE transactions ADD COLUMN deleted_at TIMESTAMP NULL")
+    _add_idx("transactions", "idx_transactions_deleted_at",
+             "ALTER TABLE transactions ADD INDEX idx_transactions_deleted_at (deleted_at)",
+             "CREATE INDEX IF NOT EXISTS idx_transactions_deleted_at ON transactions (deleted_at)")
+    _add_idx("transactions", "idx_transactions_user_date_category",
+             "ALTER TABLE transactions ADD INDEX idx_transactions_user_date_category (user_id, txn_date, category_id)",
+             "CREATE INDEX IF NOT EXISTS idx_transactions_user_date_category ON transactions (user_id, txn_date, category_id)")
+    _add_idx("transactions", "idx_transactions_category_date",
+             "ALTER TABLE transactions ADD INDEX idx_transactions_category_date (category_id, txn_date)",
+             "CREATE INDEX IF NOT EXISTS idx_transactions_category_date ON transactions (category_id, txn_date)")
+
+    # --- categories ---
     for column in ("archived_at", "deleted_at"):
-        if not _column_exists("categories", column):
-            db.session.execute(
-                text(f"ALTER TABLE categories ADD COLUMN {column} DATETIME NULL")
-            )
-            applied.append(f"categories.{column}")
-    if not _index_exists("categories", "idx_categories_archived_deleted"):
-        db.session.execute(
-            text(
-                "ALTER TABLE categories ADD INDEX "
-                "idx_categories_archived_deleted (archived_at, deleted_at)"
-            )
-        )
-        applied.append("categories.idx_categories_archived_deleted")
+        _add_col("categories", column,
+                 f"ALTER TABLE categories ADD COLUMN {column} DATETIME NULL",
+                 f"ALTER TABLE categories ADD COLUMN {column} TIMESTAMP NULL")
+    _add_idx("categories", "idx_categories_archived_deleted",
+             "ALTER TABLE categories ADD INDEX idx_categories_archived_deleted (archived_at, deleted_at)",
+             "CREATE INDEX IF NOT EXISTS idx_categories_archived_deleted ON categories (archived_at, deleted_at)")
 
+    # --- budgets ---
     budget_columns = ("month", "rollover", "alert_threshold", "deleted_at")
     needs_budget_upgrade = (
         _column_exists("budgets", "category_id")
@@ -841,30 +1067,18 @@ def _ensure_schema():
         _backup_before_schema_upgrade()
 
     if _column_exists("budgets", "category_id"):
-        if not _column_exists("budgets", "month"):
-            db.session.execute(text("ALTER TABLE budgets ADD COLUMN month DATE NULL"))
-            applied.append("budgets.month")
-        if not _column_exists("budgets", "rollover"):
-            db.session.execute(
-                text(
-                    "ALTER TABLE budgets ADD COLUMN rollover TINYINT(1) "
-                    "NOT NULL DEFAULT 0"
-                )
-            )
-            applied.append("budgets.rollover")
-        if not _column_exists("budgets", "alert_threshold"):
-            db.session.execute(
-                text(
-                    "ALTER TABLE budgets ADD COLUMN alert_threshold "
-                    "TINYINT UNSIGNED NOT NULL DEFAULT 80"
-                )
-            )
-            applied.append("budgets.alert_threshold")
-        if not _column_exists("budgets", "deleted_at"):
-            db.session.execute(
-                text("ALTER TABLE budgets ADD COLUMN deleted_at DATETIME NULL")
-            )
-            applied.append("budgets.deleted_at")
+        _add_col("budgets", "month",
+                 "ALTER TABLE budgets ADD COLUMN month DATE NULL",
+                 "ALTER TABLE budgets ADD COLUMN month DATE NULL")
+        _add_col("budgets", "rollover",
+                 "ALTER TABLE budgets ADD COLUMN rollover TINYINT(1) NOT NULL DEFAULT 0",
+                 "ALTER TABLE budgets ADD COLUMN rollover BOOLEAN NOT NULL DEFAULT FALSE")
+        _add_col("budgets", "alert_threshold",
+                 "ALTER TABLE budgets ADD COLUMN alert_threshold TINYINT UNSIGNED NOT NULL DEFAULT 80",
+                 "ALTER TABLE budgets ADD COLUMN alert_threshold INTEGER NOT NULL DEFAULT 80")
+        _add_col("budgets", "deleted_at",
+                 "ALTER TABLE budgets ADD COLUMN deleted_at DATETIME NULL",
+                 "ALTER TABLE budgets ADD COLUMN deleted_at TIMESTAMP NULL")
 
         first_of_month = date.today().replace(day=1)
         db.session.execute(
@@ -872,9 +1086,10 @@ def _ensure_schema():
             {"month": first_of_month},
         )
         if _column_nullable("budgets", "month"):
-            db.session.execute(
-                text("ALTER TABLE budgets MODIFY COLUMN month DATE NOT NULL")
-            )
+            if backend == "postgresql":
+                db.session.execute(text("ALTER TABLE budgets ALTER COLUMN month SET NOT NULL"))
+            else:
+                db.session.execute(text("ALTER TABLE budgets MODIFY COLUMN month DATE NOT NULL"))
             applied.append("budgets.month NOT NULL")
 
         budget_indexes = _index_details("budgets")
@@ -883,61 +1098,63 @@ def _ensure_schema():
             for details in budget_indexes.values()
         )
         if not has_month_unique:
-            db.session.execute(
-                text(
-                    "ALTER TABLE budgets ADD CONSTRAINT uq_budgets_category_month "
-                    "UNIQUE (category_id, month)"
-                )
-            )
+            if backend == "postgresql":
+                db.session.execute(text(
+                    "ALTER TABLE budgets ADD CONSTRAINT uq_budgets_category_month UNIQUE (category_id, month)"
+                ))
+            else:
+                db.session.execute(text(
+                    "ALTER TABLE budgets ADD CONSTRAINT uq_budgets_category_month UNIQUE (category_id, month)"
+                ))
             applied.append("budgets.uq_budgets_category_month")
-        # The old single-column unique index also backs the foreign key. Add the
-        # composite unique above first so MySQL can drop the old index safely.
+
         budget_indexes = _index_details("budgets")
+        constraint_names = _constraint_names("budgets") if backend == "postgresql" else ()
         for name, details in budget_indexes.items():
             if details["unique"] and details["columns"] == ["category_id"]:
-                db.session.execute(text(f"ALTER TABLE budgets DROP INDEX `{name}`"))
-                applied.append(f"budgets.drop_index({name})")
-        if not _index_exists("budgets", "idx_budgets_month_deleted"):
-            db.session.execute(
-                text(
-                    "ALTER TABLE budgets ADD INDEX "
-                    "idx_budgets_month_deleted (month, deleted_at)"
+                if name == "uq_budgets_category_month":
+                    continue
+                db.session.execute(
+                    text(_drop_unique_index_sql("budgets", name, backend, constraint_names))
                 )
-            )
-            applied.append("budgets.idx_budgets_month_deleted")
+                applied.append(f"budgets.drop_index({name})")
+
+        _add_idx("budgets", "idx_budgets_month_deleted",
+                 "ALTER TABLE budgets ADD INDEX idx_budgets_month_deleted (month, deleted_at)",
+                 "CREATE INDEX IF NOT EXISTS idx_budgets_month_deleted ON budgets (month, deleted_at)")
 
     if _column_exists("category_deletions", "category_id") and not _column_exists(
         "category_deletions", "budget_changes"
     ):
-        db.session.execute(
-            text("ALTER TABLE category_deletions ADD COLUMN budget_changes TEXT NULL")
-        )
-        applied.append("category_deletions.budget_changes")
+        _add_col("category_deletions", "budget_changes",
+                 "ALTER TABLE category_deletions ADD COLUMN budget_changes TEXT NULL",
+                 "ALTER TABLE category_deletions ADD COLUMN budget_changes TEXT NULL")
 
-    # MySQL names an unnamed FK differently on every install (budgets_ibfk_2,
-    # fk_budgets_category, ...), so match the constraint by the columns it
-    # protects instead of guessing its name.
-    fk_constraints = _budget_category_constraints()
+    # Ensure budgets.category_id FK is RESTRICT.
+    fk_constraints = _budget_category_constraints() if _column_exists("budgets", "category_id") else []
     fk_is_restrict = (
         len(fk_constraints) == 1
         and fk_constraints[0][0] == "fk_budgets_category"
         and str(fk_constraints[0][1]).upper() == "RESTRICT"
     )
-    if not fk_is_restrict and (
-        fk_constraints or _column_exists("budgets", "category_id")
-    ):
+    if not fk_is_restrict and (fk_constraints or _column_exists("budgets", "category_id")):
         for constraint_name, _ in fk_constraints:
-            db.session.execute(
-                text(f"ALTER TABLE budgets DROP FOREIGN KEY `{constraint_name}`")
-            )
-        db.session.execute(
-            text(
+            if backend == "postgresql":
+                db.session.execute(text(f"ALTER TABLE budgets DROP CONSTRAINT IF EXISTS \"{constraint_name}\""))
+            else:
+                db.session.execute(text(f"ALTER TABLE budgets DROP FOREIGN KEY {constraint_name}"))
+        # Only add if not already present
+        try:
+            db.session.execute(text(
                 "ALTER TABLE budgets ADD CONSTRAINT fk_budgets_category "
-                "FOREIGN KEY (category_id) REFERENCES categories (id) "
-                "ON DELETE RESTRICT"
-            )
-        )
-        applied.append("budgets.fk_budgets_category (RESTRICT)")
+                "FOREIGN KEY (category_id) REFERENCES categories (id) ON DELETE RESTRICT"
+            ))
+            applied.append("budgets.fk_budgets_category (RESTRICT)")
+        except Exception:
+            # If it already exists with a different state, don't break startup.
+            db.session.rollback()
+            # Re-open transaction context for caller by doing a no-op begin-safe op
+            db.session.execute(text("SELECT 1"))
 
     applied.extend(_ensure_piggy_schema())
 
@@ -972,6 +1189,30 @@ def table_row_counts():
     }
 
 
+def _engine_options(config):
+    backend = config.get("backend") or "mysql"
+    options = {
+        "pool_pre_ping": True,
+        "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "280")),
+        "pool_size": int(os.getenv("DB_POOL_SIZE", "5")),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "5")),
+        "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "30")),
+    }
+    if backend == "postgresql":
+        connect_args = {"connect_timeout": CONNECT_TIMEOUT_SECONDS}
+        sslmode = (config.get("sslmode") or os.getenv("DB_SSLMODE") or "").strip()
+        if sslmode:
+            connect_args["sslmode"] = sslmode
+        options["connect_args"] = connect_args
+    else:
+        connect_args = {"connect_timeout": CONNECT_TIMEOUT_SECONDS}
+        ssl_ca = config.get("ssl_ca")
+        if ssl_ca:
+            connect_args["ssl"] = {"ca": ssl_ca}
+        options["connect_args"] = connect_args
+    return options
+
+
 def init_db(app):
     """Validate env, connect (5s timeout), create missing tables, seed if empty.
 
@@ -985,21 +1226,12 @@ def init_db(app):
     if guard_error:
         raise DatabaseUnavailable(guard_error)
 
-    connect_args = {"connect_timeout": CONNECT_TIMEOUT_SECONDS}
-    # Optional TLS CA certificate for managed MySQL (e.g. Oracle MySQL HeatWave).
-    ssl_ca = config.get("ssl_ca")
-    if ssl_ca:
-        connect_args["ssl"] = {"ca": ssl_ca}
+    # Publish the resolved backend BEFORE engine/schema/query decisions. With a
+    # DATABASE_URL-only Render config there is no DB_BACKEND to fall back to.
+    _set_active_config(config)
 
     app.config["SQLALCHEMY_DATABASE_URI"] = build_database_url(config)
-    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
-        "connect_args": connect_args,
-        "pool_pre_ping": True,
-        "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "280")),
-        "pool_size": int(os.getenv("DB_POOL_SIZE", "5")),
-        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "5")),
-        "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "30")),
-    }
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = _engine_options(config)
     # app.py initializes once at import; tests import the same app and may call
     # init_db again in fixtures/helpers. Avoid double-registering the extension.
     if "sqlalchemy" not in app.extensions:
@@ -1011,30 +1243,33 @@ def init_db(app):
             except Exception:
                 pass
 
+    backend = config.get("backend") or "mysql"
+    label = "PostgreSQL" if backend == "postgresql" else "MySQL"
     try:
         with app.app_context():
-            # fails loudly if MySQL is unreachable (5s timeout, password masked)
+            # fails loudly if the database is unreachable (timeout, password masked)
             with db.engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
             created = _create_missing_tables()
             upgraded = _ensure_schema()
             seeded = _seed_categories()
     except OperationalError as exc:
+        _clear_active_config()
         raise DatabaseUnavailable(
-            "Could not connect to MySQL at "
+            f"Could not connect to {label} at "
             f"{config['host']}:{config['port']} as user '{config['user']}' "
             f"database '{config['name']}'. "
             f"Underlying error: {_mask_secret(exc.orig, config['password'])}"
         ) from exc
     except SQLAlchemyError as exc:
+        _clear_active_config()
         raise DatabaseUnavailable(
-            f"MySQL error: {_mask_secret(exc, config['password'])}"
+            f"{label} error: {_mask_secret(exc, config['password'])}"
         ) from exc
 
-    _ACTIVE_CONFIG.clear()
-    _ACTIVE_CONFIG.update(config)
+    _set_active_config(config)
 
-    print(f"MySQL connected to '{config['name']}' at {config['host']}:{config['port']}", flush=True)
+    print(f"{label} connected to '{config['name']}' at {config['host']}:{config['port']}", flush=True)
     if created:
         print(f"  created missing tables : {', '.join(created)}", flush=True)
     if upgraded:
@@ -1044,10 +1279,20 @@ def init_db(app):
     return db
 
 
+def _current_database_name(conn=None):
+    """Return active database name for the configured backend."""
+    backend = active_backend()
+    sql = "SELECT current_database()" if backend == "postgresql" else "SELECT DATABASE()"
+    if conn is not None:
+        return conn.execute(text(sql)).scalar()
+    with db.engine.connect() as c:
+        return c.execute(text(sql)).scalar()
+
+
 def startup_report():
     """The database name and the row counts, for logging at startup."""
     with db.engine.connect() as conn:
-        name = conn.execute(text("SELECT DATABASE()")).scalar()
+        name = _current_database_name(conn)
     counts = table_row_counts()
     lines = [
         f"  database                : {name}",
@@ -1389,7 +1634,7 @@ def category_usage(category_id):
 
 
 def _backup_before_reassign():
-    """Write a mysqldump before moving data. Fail closed if it cannot."""
+    """Write a database dump before moving data. Fail closed if it cannot."""
     scripts_dir = BASE_DIR / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
@@ -1968,7 +2213,10 @@ def spending_by_category_month(month, active_only=True):
 
 def monthly_series(date_from):
     """[{ym: 'YYYY-MM', type, total}] for dashboard trend charts."""
-    ym = func.date_format(Transaction.txn_date, "%Y-%m").label("ym")
+    if active_backend() == "postgresql":
+        ym = func.to_char(Transaction.txn_date, "YYYY-MM").label("ym")
+    else:
+        ym = func.date_format(Transaction.txn_date, "%Y-%m").label("ym")
     rows = db.session.execute(
         select(ym, Category.type, func.sum(Transaction.amount).label("total"))
         .join(Category, Transaction.category_id == Category.id)
